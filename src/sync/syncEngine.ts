@@ -10,6 +10,7 @@ import type {
   SyncRequest,
   SyncDataChunk,
   SyncComplete,
+  SyncCompleteAck,
   SyncPhase,
 } from './types';
 import {
@@ -30,10 +31,8 @@ import {
 type ProgressCallback = (progress: SyncProgress) => void;
 type ResultCallback = (result: SyncResult) => void;
 
-interface ReceivedData {
-  records: NoiseRecord[];
-  evidence: Evidence[];
-}
+type SendState = 'idle' | 'sending' | 'completed';
+type ReceiveState = 'idle' | 'receiving' | 'merging' | 'completed';
 
 export class SyncEngine {
   private connection: WebRTCConnection;
@@ -44,11 +43,7 @@ export class SyncEngine {
   private localRecords: NoiseRecord[] = [];
   private localEvidence: Evidence[] = [];
   private remoteHandshake: SyncHandshake | null = null;
-
-  private receivedData: ReceivedData = {
-    records: [],
-    evidence: [],
-  };
+  private hasSentHandshake: boolean = false;
 
   private receivedChunks: {
     records: Map<number, Array<NoiseRecord | Evidence>>;
@@ -64,6 +59,11 @@ export class SyncEngine {
 
   private stats: SyncStats = createEmptyStats();
   private startTime: number = 0;
+
+  private sendState: SendState = 'idle';
+  private receiveState: ReceiveState = 'idle';
+  private isInitiator: boolean = false;
+  private expectsToReceive: boolean = false;
 
   private onApplyData?: (records: NoiseRecord[], evidence: Evidence[]) => Promise<void>;
   private onGetLocalData?: () => { records: NoiseRecord[]; evidence: Evidence[] };
@@ -125,6 +125,9 @@ export class SyncEngine {
       case 'complete':
         await this.handleComplete(msg);
         break;
+      case 'complete_ack':
+        await this.handleCompleteAck(msg);
+        break;
       case 'error':
         this.emitProgress('error', 0, 0, msg.message);
         this.onResult?.({
@@ -145,13 +148,35 @@ export class SyncEngine {
       lastSeen: new Date().toISOString(),
     });
     this.emitProgress('connected', 1, 1, `已连接到 ${msg.deviceName}`);
+
+    if (!this.hasSentHandshake) {
+      await this.sendHandshake();
+    }
+  }
+
+  private async sendHandshake() {
+    const localData = this.onGetLocalData?.() ?? { records: [], evidence: [] };
+
+    const handshake: SyncHandshake = {
+      type: 'handshake',
+      deviceId: getDeviceId(),
+      deviceName: getDeviceName(),
+      recordCount: localData.records.length,
+      evidenceCount: localData.evidence.length,
+      latestUpdatedAt: getLatestUpdatedAt(localData.records),
+    };
+    this.connection.sendMessage(handshake);
+    this.hasSentHandshake = true;
   }
 
   async startSync(mode: SyncMode) {
+    this.isInitiator = true;
     this.mode = mode;
     this.startTime = Date.now();
     this.stats = createEmptyStats();
-    this.receivedData = { records: [], evidence: [] };
+    this.sendState = 'idle';
+    this.receiveState = 'idle';
+    this.hasSentHandshake = false;
     this.receivedChunks = {
       records: new Map(),
       evidence: new Map(),
@@ -165,15 +190,7 @@ export class SyncEngine {
 
     this.emitProgress('negotiating', 1, 3, '正在协商同步参数...');
 
-    const handshake: SyncHandshake = {
-      type: 'handshake',
-      deviceId: getDeviceId(),
-      deviceName: getDeviceName(),
-      recordCount: this.localRecords.length,
-      evidenceCount: this.localEvidence.length,
-      latestUpdatedAt: getLatestUpdatedAt(this.localRecords),
-    };
-    this.connection.sendMessage(handshake);
+    await this.sendHandshake();
 
     this.emitProgress('negotiating', 2, 3, '等待对方响应...');
 
@@ -184,34 +201,74 @@ export class SyncEngine {
     }
 
     if (!this.remoteHandshake) {
-      throw new Error('等待对方响应超时');
+      throw new Error('等待对方响应超时，请确保对方设备也已进入同步页面并点击开始同步');
     }
 
     this.emitProgress('negotiating', 3, 3, '协商完成');
 
+    const sinceTimestamp = this.getSinceTimestampForSend();
     const request: SyncRequest = {
       type: 'request',
       mode,
-      sinceTimestamp: mode === 'bidirectional' || mode === 'unilateral_pull'
-        ? getLatestUpdatedAt(this.localRecords)
-        : null,
+      sinceTimestamp,
     };
     this.connection.sendMessage(request);
 
-    if (mode === 'unilateral_push' || mode === 'bidirectional') {
-      await this.sendLocalData(request.sinceTimestamp);
+    if (this.shouldSendData()) {
+      this.sendState = 'sending';
+      await this.sendLocalData(sinceTimestamp);
+    } else {
+      this.sendState = 'completed';
     }
+
+    if (this.mode === 'unilateral_pull' || this.mode === 'bidirectional') {
+      this.expectsToReceive = true;
+    }
+
+    this.checkAllDone();
+  }
+
+  private getSinceTimestampForSend(): string | null {
+    if (this.mode === 'unilateral_push') {
+      return null;
+    }
+    return getLatestUpdatedAt(this.localRecords);
+  }
+
+  private shouldSendData(): boolean {
+    return this.mode === 'unilateral_push' || this.mode === 'bidirectional';
   }
 
   private async handleRequest(msg: SyncRequest) {
     this.mode = msg.mode;
+    this.startTime = Date.now();
+    this.stats = createEmptyStats();
+    this.sendState = 'idle';
+    this.receiveState = 'idle';
+    this.receivedChunks = {
+      records: new Map(),
+      evidence: new Map(),
+      recordsTotal: 0,
+      evidenceTotal: 0,
+    };
+
     const localData = this.onGetLocalData?.() ?? { records: [], evidence: [] };
     this.localRecords = localData.records;
     this.localEvidence = localData.evidence;
 
-    if (msg.mode === 'unilateral_pull' || msg.mode === 'bidirectional') {
+    this.emitProgress('transferring', 0, 100, '准备接收数据...');
+
+    const needSend = msg.mode === 'unilateral_pull' || msg.mode === 'bidirectional';
+    this.expectsToReceive = msg.mode === 'unilateral_push' || msg.mode === 'bidirectional';
+
+    if (needSend) {
+      this.sendState = 'sending';
       await this.sendLocalData(msg.sinceTimestamp);
+    } else {
+      this.sendState = 'completed';
     }
+
+    this.checkAllDone();
   }
 
   private async sendLocalData(since: string | null) {
@@ -224,7 +281,8 @@ export class SyncEngine {
 
     if (totalItems === 0) {
       this.emitProgress('transferring', 100, 100, '无增量数据需要传输');
-      this.sendComplete();
+      this.sendComplete(true);
+      this.sendState = 'completed';
       return;
     }
 
@@ -263,10 +321,15 @@ export class SyncEngine {
       await new Promise((r) => setTimeout(r, 50));
     }
 
-    this.sendComplete();
+    this.sendComplete(true);
+    this.sendState = 'completed';
   }
 
   private async handleDataChunk(msg: SyncDataChunk) {
+    if (this.receiveState === 'idle') {
+      this.receiveState = 'receiving';
+    }
+
     const targetMap = msg.isRecords ? this.receivedChunks.records : this.receivedChunks.evidence;
     if (msg.isRecords) {
       this.receivedChunks.recordsTotal = msg.totalChunks;
@@ -284,14 +347,38 @@ export class SyncEngine {
       totalExpected,
       `接收数据块 ${totalReceived}/${totalExpected}`,
     );
+  }
 
-    if (
-      this.receivedChunks.records.size >= this.receivedChunks.recordsTotal &&
-      this.receivedChunks.evidence.size >= this.receivedChunks.evidenceTotal &&
-      totalExpected > 0
-    ) {
+  private async handleComplete(msg: SyncComplete) {
+    if (msg.isSender) {
+      this.receiveState = 'merging';
       await this.assembleAndMergeData();
+      this.receiveState = 'completed';
+
+      const ack: SyncCompleteAck = {
+        type: 'complete_ack',
+        stats: { ...this.stats },
+      };
+      this.connection.sendMessage(ack);
+
+      this.checkAllDone();
     }
+  }
+
+  private async handleCompleteAck(msg: SyncCompleteAck) {
+    if (this.sendState === 'sending') {
+      this.sendState = 'completed';
+    }
+    if (msg.stats) {
+      this.stats.recordsAdded = Math.max(this.stats.recordsAdded, msg.stats.recordsAdded);
+      this.stats.recordsUpdated = Math.max(this.stats.recordsUpdated, msg.stats.recordsUpdated);
+      this.stats.recordsSkipped = Math.max(this.stats.recordsSkipped, msg.stats.recordsSkipped);
+      this.stats.recordsConflicted = Math.max(this.stats.recordsConflicted, msg.stats.recordsConflicted);
+      this.stats.evidenceAdded = Math.max(this.stats.evidenceAdded, msg.stats.evidenceAdded);
+      this.stats.evidenceUpdated = Math.max(this.stats.evidenceUpdated, msg.stats.evidenceUpdated);
+      this.stats.evidenceSkipped = Math.max(this.stats.evidenceSkipped, msg.stats.evidenceSkipped);
+    }
+    this.checkAllDone();
   }
 
   private async assembleAndMergeData() {
@@ -317,58 +404,68 @@ export class SyncEngine {
       }
     }
 
+    const totalItems = records.length + evidence.length;
+    if (totalItems === 0) {
+      this.emitProgress('merging', 100, 100, '无数据需要合并');
+      return;
+    }
+
     this.emitProgress('merging', 30, 100, `接收到 ${records.length} 条记录和 ${evidence.length} 条证据`);
 
-    if (this.mode === 'unilateral_pull' || this.mode === 'bidirectional') {
-      const localData = this.onGetLocalData?.() ?? { records: [], evidence: [] };
+    const localData = this.onGetLocalData?.() ?? { records: [], evidence: [] };
 
-      this.emitProgress('merging', 50, 100, '正在合并记录数据...');
-      const recordMerge = mergeRemoteRecords(localData.records, records);
+    this.emitProgress('merging', 50, 100, '正在合并记录数据...');
+    const recordMerge = mergeRemoteRecords(localData.records, records);
 
-      this.emitProgress('merging', 75, 100, '正在合并证据数据...');
-      const evidenceMerge = mergeRemoteEvidence(localData.evidence, evidence);
+    this.emitProgress('merging', 75, 100, '正在合并证据数据...');
+    const evidenceMerge = mergeRemoteEvidence(localData.evidence, evidence);
 
-      this.stats.recordsAdded = recordMerge.stats.recordsAdded;
-      this.stats.recordsUpdated = recordMerge.stats.recordsUpdated;
-      this.stats.recordsSkipped = recordMerge.stats.recordsSkipped;
-      this.stats.recordsConflicted = recordMerge.stats.recordsConflicted;
-      this.stats.evidenceAdded = evidenceMerge.stats.evidenceAdded;
-      this.stats.evidenceUpdated = evidenceMerge.stats.evidenceUpdated;
-      this.stats.evidenceSkipped = evidenceMerge.stats.evidenceSkipped;
+    this.stats.recordsAdded = recordMerge.stats.recordsAdded;
+    this.stats.recordsUpdated = recordMerge.stats.recordsUpdated;
+    this.stats.recordsSkipped = recordMerge.stats.recordsSkipped;
+    this.stats.recordsConflicted = recordMerge.stats.recordsConflicted;
+    this.stats.evidenceAdded = evidenceMerge.stats.evidenceAdded;
+    this.stats.evidenceUpdated = evidenceMerge.stats.evidenceUpdated;
+    this.stats.evidenceSkipped = evidenceMerge.stats.evidenceSkipped;
 
-      this.emitProgress('merging', 90, 100, '正在保存合并结果...');
-      await this.onApplyData?.(recordMerge.merged, evidenceMerge.merged);
-    }
+    this.emitProgress('merging', 90, 100, '正在保存合并结果...');
+    await this.onApplyData?.(recordMerge.merged, evidenceMerge.merged);
 
     this.emitProgress('merging', 100, 100, '合并完成');
   }
 
-  private sendComplete() {
-    const finalStats: SyncStats = {
-      ...this.stats,
-      durationMs: Date.now() - this.startTime,
-    };
+  private sendComplete(isSender: boolean) {
     const completeMsg: SyncComplete = {
       type: 'complete',
-      stats: finalStats,
+      stats: { ...this.stats },
+      isSender,
     };
     this.connection.sendMessage(completeMsg);
   }
 
-  private async handleComplete(msg: SyncComplete) {
-    const finalStats: SyncStats = {
-      ...this.stats,
-      ...msg.stats,
-      durationMs: Date.now() - this.startTime,
-    };
+  private checkAllDone() {
+    const sendDone = this.sendState === 'completed';
 
-    this.emitProgress('completed', 100, 100, '同步完成');
+    let receiveDone: boolean;
+    if (!this.expectsToReceive) {
+      receiveDone = true;
+    } else {
+      receiveDone = this.receiveState === 'completed';
+    }
 
-    this.onResult?.({
-      success: true,
-      mode: this.mode,
-      stats: finalStats,
-    });
+    const allDone = sendDone && receiveDone;
+
+    if (allDone) {
+      this.emitProgress('completed', 100, 100, '同步完成');
+      this.onResult?.({
+        success: true,
+        mode: this.mode,
+        stats: {
+          ...this.stats,
+          durationMs: Date.now() - this.startTime,
+        },
+      });
+    }
   }
 
   getStats(): SyncStats {

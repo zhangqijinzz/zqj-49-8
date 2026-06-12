@@ -86,6 +86,12 @@ export interface SyncProgressAck {
 export interface SyncComplete {
   type: 'complete';
   stats: SyncStats;
+  isSender: boolean;
+}
+
+export interface SyncCompleteAck {
+  type: 'complete_ack';
+  stats: SyncStats;
 }
 
 export interface SyncErrorMessage {
@@ -99,6 +105,7 @@ export type SyncMessage =
   | SyncDataChunk
   | SyncProgressAck
   | SyncComplete
+  | SyncCompleteAck
   | SyncErrorMessage;
 
 export interface WebRTCConfig {
