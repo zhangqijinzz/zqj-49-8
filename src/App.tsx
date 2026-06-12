@@ -4,6 +4,7 @@ import Dashboard from '@/pages/Dashboard';
 import NoiseLog from '@/pages/NoiseLog';
 import RecordDetail from '@/pages/RecordDetail';
 import ExportReport from '@/pages/ExportReport';
+import SyncPage from '@/pages/SyncPage';
 
 const router = createBrowserRouter([
   {
@@ -30,6 +31,10 @@ const router = createBrowserRouter([
       {
         path: 'export',
         element: <ExportReport />,
+      },
+      {
+        path: 'sync',
+        element: <SyncPage />,
       },
     ],
   },

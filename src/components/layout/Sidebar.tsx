@@ -6,6 +6,7 @@ import {
   FileBarChart,
   Volume2,
   Plus,
+  Wifi,
 } from 'lucide-react';
 import { cn } from '../../lib/utils';
 import { Button } from '../ui/Button';
@@ -54,6 +55,12 @@ const NAV_ITEMS: NavItem[] = [
     label: '汇总导出',
     hint: '报告与数据导出',
   },
+  {
+    to: '/sync',
+    icon: Wifi,
+    label: '局域网同步',
+    hint: '多设备数据同步',
+  },
 ];
 
 /**
@@ -68,9 +75,10 @@ const NAV_ITEMS: NavItem[] = [
 export const Sidebar: React.FC<SidebarProps> = ({
   className,
   collapsed = false,
-  onToggleCollapsed,
+  onToggleCollapsed: _onToggleCollapsed,
   onNewRecord,
 }) => {
+  void _onToggleCollapsed;
   return (
     <>
       {/* ============== 桌面端侧边栏 ============== */}

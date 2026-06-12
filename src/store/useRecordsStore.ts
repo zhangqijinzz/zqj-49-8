@@ -4,7 +4,7 @@
  */
 
 import { create } from 'zustand';
-import type { NoiseRecord, Evidence, NoiseType, ImpactCategory } from '@/types';
+import type { NoiseRecord, Evidence, NoiseType } from '@/types';
 import { generateId } from '@/utils/idUtils';
 
 // ==================== 类型定义 ====================
@@ -59,6 +59,10 @@ export interface RecordsState {
 
   // ===== 持久化方法 =====
   hydrateFromStorage: () => void;
+
+  // ===== 同步批量方法 =====
+  importBulk: (records: NoiseRecord[], evidence: Evidence[]) => void;
+  exportAll: () => { records: NoiseRecord[]; evidence: Evidence[] };
 }
 
 // ==================== LocalStorage Key ====================
@@ -437,6 +441,22 @@ export const useRecordsStore = create<RecordsState>((set, get) => ({
     } else {
       persistEvidence(get().evidence);
     }
+  },
+
+  // ===== 同步批量方法 =====
+
+  importBulk: (records, evidence) => {
+    set({ records, evidence });
+    persistRecords(records);
+    persistEvidence(evidence);
+  },
+
+  exportAll: () => {
+    const state = get();
+    return {
+      records: [...state.records],
+      evidence: [...state.evidence],
+    };
   },
 }));
 
